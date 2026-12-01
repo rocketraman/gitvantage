@@ -1,5 +1,5 @@
 [versions]
-compose = "1.12.2"
+compose = "1.13.0"
 detekt = "2.0.0-alpha.6"
 dbusJava = "5.2.2"
 fileKit = "0.17.0"
