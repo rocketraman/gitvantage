@@ -18,10 +18,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -78,9 +81,28 @@ private const val GROUP_BY_TIP =
     "Groups the list by tag namespace. Options here fill in automatically from the namespaces you " +
         "use in tags: tag a repo “namespace:value” (e.g. “kind:work”) and a “Kind” option appears."
 
+/**
+ * The handle a window-level shortcut uses to put the caret in the toolbar's filter field. It lives
+ * above the window content because the key handler that calls it does: nothing in the window is
+ * focused when it opens, so a handler inside the content would never see the key.
+ */
+class FilterFieldFocus {
+    internal val requester = FocusRequester()
+    internal var edit: TextEditState? = null
+
+    /** A `/` went down with nothing to claim it; its key-up does the focusing. */
+    internal var slashArmed = false
+
+    /** Focus the filter with its text selected, so typing replaces the filter rather than appending. */
+    fun focus() {
+        requester.requestFocus()
+        edit?.selectAll()
+    }
+}
+
 /** Toolbar: search · Group-by · fetched · Fetch all · Add repo. */
 @Composable
-fun Toolbar(state: AppState) {
+fun Toolbar(state: AppState, filterFocus: FilterFieldFocus) {
     Row(
         Modifier.fillMaxWidth().background(Tokens.panelFb)
             .drawBottomBorder(Tokens.borderEd)
@@ -106,13 +128,15 @@ fun Toolbar(state: AppState) {
                 // re-groups and re-lays out the whole repo list — so the caret has to be held
                 // outside that recomposition. See [TextEditState] for what goes wrong otherwise.
                 val edit = rememberTextEdit(state.searchText)
+                SideEffect { filterFocus.edit = edit }
                 EditField(
                     edit = edit,
                     onText = { state.searchText = it },
                     singleLine = true,
                     textStyle = TextStyle(fontSize = 13.sp, color = Tokens.text, fontFamily = UiFont),
                     cursorBrush = SolidColor(Tokens.accent),
-                    modifier = Modifier.fillMaxWidth().selectAllOnDoubleClick { edit.selectAll() },
+                    modifier = Modifier.fillMaxWidth().focusRequester(filterFocus.requester)
+                        .selectAllOnDoubleClick { edit.selectAll() },
                 )
             }
         }
