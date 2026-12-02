@@ -145,8 +145,9 @@ dependencies {
     implementation(compose.desktop.currentOs)
     // The entry-point module — provides nucleusApplication and DecoratedWindow
     implementation(libs.nucleus.application)
-    // Enable the Tao backend (Rust-native windowing)
-    implementation(libs.nucleus.decorated.window.tao)
+    // The Tao windowing runtime (Rust-native). Transitive via nucleus-application, but TitleBar is
+    // called directly, so it is declared directly.
+    implementation(libs.nucleus.window.runtime)
     // The desktop's light/dark preference (XDG portal on Linux, native on macOS/Windows), pushed
     // as it changes. Already on the classpath via nucleus-application — which installs it over
     // Compose's LocalSystemTheme — but Theme.kt calls it directly, so it is declared directly.
