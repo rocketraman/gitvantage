@@ -4,62 +4,127 @@
 package com.gitvantage.git
 
 import de.infix.testBalloon.framework.core.testSuite
+import dev.nucleusframework.fswatcher.FsWatchers
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
 
 /**
- * How many watch registrations a repo costs.
+ * What a repo's watch set is: the code and `.git` watched, the build output beside them not.
  *
- * This is a resource test, not a behaviour test, and it exists because getting it wrong did real
- * damage outside the app. Every registration is a native watcher, and on Linux a native watcher is
- * an `inotify_init()` drawn from a limit shared with every other process on the machine. Splitting a
- * repo's watch into one per non-ignored top-level directory took 36 repos from 36 instances to 258
- * of 512, and the desktop began warning that file monitoring was about to fail — for everything, not
- * only for this app.
- *
- * So the count is the thing worth pinning. A future change that makes the watch set cleverer has to
- * come with a way of sharing one instance across registrations, or it will do this again quietly.
+ * The failure worth guarding against is watching too little — a directory left out here stops
+ * refreshing the repo when the user edits it. Watching too much only costs a walk.
  */
 val RepoWatchRoots by testSuite {
     testFixture { Sandbox() } asContextForEach {
 
-        test("a repo costs exactly one registration, however many directories it has") {
+        test("an ignored build directory is left out; the code and .git are watched recursively") {
             val work = repo()
             commit(work, ".gitignore", "build/\n", "ignore build output")
-            listOf("build/classes", "src/main", "docs", "gradle", "packaging").forEach {
-                java.io.File(work, it).mkdirs()
-            }
+            listOf("build/classes", "src/main", "docs").forEach { File(work, it).mkdirs() }
 
-            val roots = WatchRoots.forRepo(work.path)
+            val roots = WatchRoots.forRepo(work.path, WatchRoots.ignoredDirs(work.path))
 
-            assert(roots.size == 1) {
-                "a repo now costs ${roots.size} inotify instances instead of 1 — see this file's header"
-            }
+            // Shallow at the top: top-level files, and the arrival of a directory that needs a watch.
+            assert(WatchRoot(work.path, recursive = false) in roots) { "roots: $roots" }
+            val recursive = roots.filter { it.recursive }.map { File(it.path).name }.toSet()
+            assert(recursive == setOf(".git", "src", "docs")) { "recursive: $recursive" }
         }
 
-        test("that one registration is recursive and rooted at the repo") {
+        test("with nothing ignored it is one recursive watch on the repo, as before") {
             val work = repo()
-            val root = WatchRoots.forRepo(work.path).single()
+            File(work, "src/main").mkdirs()
 
-            // Recursive because it is the only watch there is: anything shallower would leave the
-            // repo's own subdirectories unwatched entirely.
-            assert(root.recursive)
-            assert(root.path == work.path)
+            assert(WatchRoots.forRepo(work.path, WatchRoots.ignoredDirs(work.path)) == listOf(WatchRoot(work.path, true)))
+        }
+
+        test("an ignored directory with tracked files in it is still watched") {
+            val work = repo()
+            commit(work, ".gitignore", ".idea/\nbuild/\n", "ignore the IDE and the build")
+            File(work, "build").mkdirs()
+            File(work, ".idea").mkdirs()
+            File(work, ".idea/runConfig.xml").writeText("<shared/>")
+            git(work, "add", "-f", ".idea/runConfig.xml")
+            git(work, "commit", "-q", "-m", "share a run configuration")
+
+            val roots = WatchRoots.forRepo(work.path, WatchRoots.ignoredDirs(work.path))
+
+            assert(WatchRoot(File(work, ".idea").path, recursive = true) in roots) { "roots: $roots" }
+        }
+
+        test("a directory that appeared after git was asked is watched, not missed") {
+            val work = repo()
+            commit(work, ".gitignore", "build/\n", "ignore build output")
+            File(work, "build").mkdirs()
+            val dirs = WatchRoots.ignoredDirs(work.path)
+            File(work, "app").mkdirs()
+
+            assert(WatchRoot(File(work, "app").path, recursive = true) in WatchRoots.forRepo(work.path, dirs))
+        }
+
+        test("a symlinked directory is not followed, as the recursive watch never did") {
+            val work = repo()
+            commit(work, ".gitignore", "build/\n", "ignore build output")
+            File(work, "build").mkdirs()
+            val elsewhere = File(root, "elsewhere").apply { mkdirs() }
+            Files.createSymbolicLink(File(work, "linked").toPath(), elsewhere.toPath())
+
+            val roots = WatchRoots.forRepo(work.path, WatchRoots.ignoredDirs(work.path))
+
+            assert(roots.none { File(it.path).name == "linked" }) { "roots: $roots" }
         }
 
         test("a folder that isn't a repo still yields a watchable root") {
             // Registration happens before any scan proves the path is a repo, so this must not
             // depend on git succeeding.
-            val gone = java.io.File(root, "not-here")
-            assert(WatchRoots.forRepo(gone.path) == listOf(WatchRoot(gone.path, recursive = true)))
+            val gone = File(root, "not-here")
+            assert(WatchRoots.forRepo(gone.path, WatchRoots.ignoredDirs(gone.path)) == listOf(WatchRoot(gone.path, true)))
         }
     }
 }
 
 /**
- * Which top-level directories a repo's events can be dropped for.
+ * What a pruned watch set costs outside the app: one inotify instance per watcher, however many
+ * registrations it holds.
  *
- * The failure worth guarding against is dropping too much: a directory listed here stops refreshing
+ * This is a resource test, and it exists because getting it wrong did real damage. When every
+ * registration was its own native watcher, splitting each repo's watch by top-level directory took
+ * 36 repos from 36 inotify instances to 258 of a machine-wide 512, and the desktop warned that file
+ * monitoring was about to fail — for everything, not only this app. Nucleus 3.0.0 shares one native
+ * watcher across registrations (NucleusFramework/Nucleus#571), which is what [WatchRoots] relies on;
+ * this pins it against the watcher itself, so an upgrade that loses it fails here and not on a
+ * user's desktop. Linux only: the instances are read from `/proc/self/fd`.
+ */
+val WatchInstanceCost by testSuite {
+    testFixture { Sandbox() } asContextForEach {
+
+        test("many registrations on one watcher cost a single inotify instance") {
+            val fds = File("/proc/self/fd")
+            if (!fds.isDirectory || !runCatching { FsWatchers.isSupported() }.getOrDefault(false)) return@test
+            fun inotifyInstances() = fds.listFiles().orEmpty().count {
+                runCatching { Files.readSymbolicLink(it.toPath()).toString() }.getOrNull() == "anon_inode:inotify"
+            }
+
+            val dirs = (1..12).map { File(root, "dir-$it").apply { mkdirs() } }
+            val before = inotifyInstances()
+            val w = FsWatchers.create()
+            try {
+                dirs.forEach { w.watch(Path.of(it.path), true, it.name) }
+                val added = inotifyInstances() - before
+                assert(added <= 1) { "${dirs.size} registrations took $added inotify instances — see this suite's doc" }
+            } finally {
+                runCatching { w.close() }
+            }
+        }
+    }
+}
+
+/**
+ * Which top-level directories a repo can leave unwatched.
+ *
+ * The failure worth guarding against is listing too much: a directory listed here stops refreshing
  * the repo, so one the user edits tracked files in must never appear, however git's ignore rules
- * read. Dropping too little only costs a rescan.
+ * read. Listing too little only costs a walk.
  */
 val RepoIgnoredDirs by testSuite {
     testFixture { Sandbox() } asContextForEach {
@@ -67,7 +132,7 @@ val RepoIgnoredDirs by testSuite {
         test("an ignored build directory is listed, and source directories are not") {
             val work = repo()
             commit(work, ".gitignore", "build/\nnode_modules\n", "ignore output")
-            listOf("build/classes", "node_modules/x", "src/main").forEach { java.io.File(work, it).mkdirs() }
+            listOf("build/classes", "node_modules/x", "src/main").forEach { File(work, it).mkdirs() }
 
             val dirs = WatchRoots.ignoredDirs(work.path)
 
@@ -78,8 +143,8 @@ val RepoIgnoredDirs by testSuite {
         test("an ignored directory with tracked files in it is not listed — their edits still count") {
             val work = repo()
             commit(work, ".gitignore", ".idea/\n", "ignore the IDE")
-            java.io.File(work, ".idea").mkdirs()
-            java.io.File(work, ".idea/runConfig.xml").writeText("<shared/>")
+            File(work, ".idea").mkdirs()
+            File(work, ".idea/runConfig.xml").writeText("<shared/>")
             git(work, "add", "-f", ".idea/runConfig.xml")
             git(work, "commit", "-q", "-m", "share a run configuration")
 
@@ -94,7 +159,7 @@ val RepoIgnoredDirs by testSuite {
         }
 
         test("a folder that isn't a repo ignores nothing") {
-            val plain = java.io.File(root, "plain").apply { java.io.File(this, "build").mkdirs() }
+            val plain = File(root, "plain").apply { File(this, "build").mkdirs() }
             assert(WatchRoots.ignoredDirs(plain.path).ignored.isEmpty())
         }
     }

@@ -119,7 +119,8 @@ val NestedWorktreeWatching by testSuite {
                     runCatching { w.events.collect { if (it.source?.name == "MAIN") events += it } }
                 }
                 Thread.sleep(300)
-                // Exactly what AppState registers: one recursive watch on the repo, named for it.
+                // What AppState registers for a repo that ignores nothing: one recursive watch on
+                // the repo, named for it.
                 w.watch(Path.of(work.canonicalPath), true, "MAIN")
                 Thread.sleep(500)
 
