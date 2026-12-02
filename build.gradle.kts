@@ -29,24 +29,45 @@ repositories {
 }
 
 /**
- * The version stamped into the installers, derived from the release tag so the packages can never
- * disagree with the tag they were built from.
+ * The version stamped into the installers and shown in the app, derived from the release tag so a
+ * release can never disagree with the tag it was built from — and so a local build can never pass
+ * for one.
  *
  * Order matters. In CI the tag is read from GITHUB_REF_NAME, because actions/checkout does a
- * shallow clone *without tags* — `git describe` would find nothing there. Locally we fall back to
- * the most recent tag (`--abbrev=0`, so the result stays a plain x.y.z that the packagers accept,
- * rather than a `v0.0.1-3-gabc123` describe string). `-PappVersion=` overrides everything, and an
- * untagged checkout still builds, as a plain 0.0.0 — deliberately numeric rather than something
- * like "0.0.0-dev", because .msi/.rpm versions have to stay numeric to be packageable at all.
+ * shallow clone *without tags* — `git describe` would find nothing there. `-PappVersion=` overrides
+ * everything. Both of those are releases, and stamp a plain x.y.z.
+ *
+ * Otherwise this is a local build, and `git describe` says how far it is from the newest release
+ * tag. Exactly on the tag with a clean tree, it is that release. Anywhere past it, it is a
+ * pre-release of the *next* patch: seven commits past v1.6.1 is 1.6.2-alpha.7, so the installed
+ * package and the About panel both say which build is running, and a reinstall over the release
+ * is an upgrade rather than the same version again. Uncommitted changes add `.dirty`, because two
+ * builds at the same commit can still be different code. An untagged checkout builds as 0.0.0.
+ *
+ * The .msi and .dmg take only x.y.z, so they get the next patch alone: 1.6.2. electron-builder's
+ * MSI allows same-version upgrades, so the next local build and the 1.6.2 release each replace it,
+ * while going back to 1.6.1 is refused as the downgrade it is: persisted data has no backward
+ * migrations. The .dmg has no upgrade rule, but it's labelled the same way.
  */
+data class BuildVersion(
+    /** Plain x.y.z for the packagers that take nothing else (.msi, .dmg). */
+    val numeric: String,
+    /** What the app shows, semver-style: "1.6.2" or "1.6.2-alpha.7". */
+    val display: String,
+    val isRelease: Boolean,
+)
+
 // Only ever accept something the packagers will actually take: digits and dots. Anything else —
 // a stray non-release tag like "foo", a describe string, a branch name — is ignored rather than
 // failing the build at configuration time with "Illegal version for 'Deb'".
 fun releaseVersionOrNull(raw: String?): String? =
     raw?.trim()?.removePrefix("v")?.takeIf { it.matches(Regex("""\d+(\.\d+)*""")) }
 
+fun release(v: String) = BuildVersion(numeric = v, display = v, isRelease = true)
+
 /**
- * The most recent release tag, or null when the checkout has none to describe.
+ * `git describe --long --dirty` against the newest release tag — "v1.6.1-7-gc68eea8-dirty" — or
+ * null when the checkout has none to describe.
  *
  * A tagless checkout is the ordinary case here, not an error — CI clones shallow and without tags,
  * and a fresh clone before the first release has nothing either. Hence `isIgnoreExitValue` and an
@@ -54,21 +75,35 @@ fun releaseVersionOrNull(raw: String?): String? =
  * configuration cache a value source that throws is recorded as a cache problem, which fails the
  * build no matter who catches the exception afterwards.
  */
-fun latestReleaseTagOrNull(): String? {
-    // --match keeps non-release tags out of the answer; --abbrev=0 keeps it a plain x.y.z rather
-    // than a v1.2.3-4-gabc123 describe string.
+fun describeOrNull(): String? {
+    // --match keeps non-release tags out of the answer; --long always gives the commit count, even 0.
     val describe = providers.exec {
-        commandLine("git", "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*")
+        commandLine("git", "describe", "--tags", "--long", "--dirty", "--match", "v[0-9]*")
         isIgnoreExitValue = true
     }
-    return describe.standardOutput.asText.get().takeIf { describe.result.get().exitValue == 0 }
+    return describe.standardOutput.asText.get().trim().takeIf { describe.result.get().exitValue == 0 }
 }
 
-val appVersion: String =
-    releaseVersionOrNull(findProperty("appVersion") as String?)
-        ?: releaseVersionOrNull(System.getenv("GITHUB_REF_NAME"))
-        ?: releaseVersionOrNull(latestReleaseTagOrNull())
-        ?: "0.0.0"
+/** The local build's version from a [describeOrNull] string; null for one that doesn't parse. */
+fun localVersionOrNull(describe: String?): BuildVersion? {
+    val m = Regex("""v(\d+(?:\.\d+)*)-(\d+)-g[0-9a-f]+(-dirty)?""").matchEntire(describe ?: return null) ?: return null
+    val (tag, count, dirty) = m.destructured
+    if (count == "0" && dirty.isEmpty()) return release(tag)
+    val parts = tag.split(".").map { it.toInt() }.toMutableList()
+    while (parts.size < 3) parts += 0
+    parts[parts.lastIndex] += 1
+    val next = parts.joinToString(".")
+    val pre = "alpha.$count" + if (dirty.isEmpty()) "" else ".dirty"
+    return BuildVersion(numeric = next, display = "$next-$pre", isRelease = false)
+}
+
+val buildVersion: BuildVersion =
+    releaseVersionOrNull(findProperty("appVersion") as String?)?.let(::release)
+        ?: releaseVersionOrNull(System.getenv("GITHUB_REF_NAME"))?.let(::release)
+        ?: localVersionOrNull(describeOrNull())
+        ?: release("0.0.0")
+
+val appVersion: String = buildVersion.numeric
 
 version = appVersion
 
@@ -80,9 +115,11 @@ version = appVersion
  * registered with the image or it is silently absent. A `const val` is just code.
  */
 val generateBuildInfo = tasks.register("generateBuildInfo") {
-    val version = appVersion
+    val version = buildVersion.display
+    val isRelease = buildVersion.isRelease
     val outDir = layout.buildDirectory.dir("generated/buildInfo")
     inputs.property("version", version)
+    inputs.property("isRelease", isRelease)
     outputs.dir(outDir)
     doLast {
         val file = outDir.get().file("com/gitvantage/BuildInfo.kt").asFile
@@ -94,6 +131,9 @@ val generateBuildInfo = tasks.register("generateBuildInfo") {
             |
             |object BuildInfo {
             |    const val VERSION = "$version"
+            |
+            |    /** False for a local build past the last release tag, whose VERSION is a pre-release. */
+            |    const val IS_RELEASE = $isRelease
             |}
             |
             """.trimMargin(),
@@ -500,6 +540,13 @@ val smokeTestNativeImage = tasks.register("smokeTestNativeImage") {
         val holdSeconds = 20
         val configHome = File(temporaryDir, "config").apply { deleteRecursively(); mkdirs() }
         val result = providers.exec {
+            // xvfb-run only sets DISPLAY. On a Wayland desktop the binary would still inherit
+            // WAYLAND_DISPLAY and open its window on the developer's live session rather than on
+            // Xvfb, so take away every route to the compositor: GTK's Wayland backend falls back to
+            // the default wayland-0 socket even with WAYLAND_DISPLAY unset, hence GDK_BACKEND too.
+            environment = environment.filterKeys { it != "WAYLAND_DISPLAY" && it != "WAYLAND_SOCKET" }
+            environment("GDK_BACKEND", "x11")
+            environment("XDG_SESSION_TYPE", "x11")
             environment("XDG_CONFIG_HOME", configHome.absolutePath)
             environment("GITVANTAGE_DEBUG_STALL_MS", "1500")
             commandLine("xvfb-run", "-a", "timeout", "-s", "TERM", "$holdSeconds", binary.absolutePath)
@@ -586,6 +633,42 @@ tasks.matching { it.name.startsWith("packageGraalvm") && it.name != "packageGraa
     .configureEach {
         dependsOn(verifyGraalvmNativeImage, smokeTestNativeImage, smokeTestNativeImageSubsystems)
     }
+
+// The .rpm/.deb version, written where electron-builder reads it.
+//
+// Nucleus (2.5.18) hands electron-builder its version through a package.json in the output folder,
+// and writes that file only if it doesn't exist yet: once written it was never refreshed, so every
+// later build kept the first build's version. And the version a pre-release needs can't reach it
+// through the DSL: electron-builder accepts only semver ("1.6.2-alpha.7"), which Nucleus's
+// configuration-time check rejects for Rpm because the version has a '-'.
+//
+// So for the Linux packagers the file is written here, before each run, with the full version —
+// electron-builder itself turns the '-' into '~' for .rpm and .deb, which sorts 1.6.2~alpha.7 after
+// 1.6.1 and before 1.6.2. The other packagers get the file deleted instead, so Nucleus writes it
+// afresh from the plain x.y.z that .msi and .dmg require.
+tasks.withType<dev.nucleusframework.desktop.application.tasks.AbstractElectronBuilderPackageTask>().configureEach {
+    val packageJson = destinationDir.file("package.json")
+    val linux = name.contains("Rpm") || name.contains("Deb")
+    val version = buildVersion.display
+    inputs.property("fullVersion", version) // the DSL only sees x.y.z; alpha.7 → alpha.8 must still repackage
+    doFirst {
+        val file = packageJson.get().asFile
+        if (!linux) { file.delete(); return@doFirst }
+        file.parentFile.mkdirs()
+        file.writeText(
+            """
+            |{
+            |  "name": "gitvantage",
+            |  "version": "$version",
+            |  "description": "A git status dashboard for people who juggle a lot of repositories.",
+            |  "author": "Raman Gupta",
+            |  "private": true
+            |}
+            |
+            """.trimMargin(),
+        )
+    }
+}
 
 
 // --- Subsystem checks on the development classpath ----------------------------------------------
