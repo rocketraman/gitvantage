@@ -500,6 +500,13 @@ val smokeTestNativeImage = tasks.register("smokeTestNativeImage") {
         val holdSeconds = 20
         val configHome = File(temporaryDir, "config").apply { deleteRecursively(); mkdirs() }
         val result = providers.exec {
+            // xvfb-run only sets DISPLAY. On a Wayland desktop the binary would still inherit
+            // WAYLAND_DISPLAY and open its window on the developer's live session rather than on
+            // Xvfb, so take away every route to the compositor: GTK's Wayland backend falls back to
+            // the default wayland-0 socket even with WAYLAND_DISPLAY unset, hence GDK_BACKEND too.
+            environment = environment.filterKeys { it != "WAYLAND_DISPLAY" && it != "WAYLAND_SOCKET" }
+            environment("GDK_BACKEND", "x11")
+            environment("XDG_SESSION_TYPE", "x11")
             environment("XDG_CONFIG_HOME", configHome.absolutePath)
             environment("GITVANTAGE_DEBUG_STALL_MS", "1500")
             commandLine("xvfb-run", "-a", "timeout", "-s", "TERM", "$holdSeconds", binary.absolutePath)
