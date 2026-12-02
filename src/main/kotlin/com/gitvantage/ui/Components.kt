@@ -25,6 +25,7 @@ import androidx.compose.foundation.onClick
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerButton
@@ -195,6 +197,20 @@ class TextEditState(text: String) {
 }
 
 /**
+ * The [EditField] that holds keyboard focus, if any, so a window-level shortcut on a printable key
+ * can stand aside while someone is typing. The key event alone can't tell: under Tao the character
+ * reaches the field by its own route, and the key-down still bubbles out to the window unclaimed.
+ */
+internal object FocusedEdit {
+    var field: TextEditState? = null
+        private set
+
+    internal fun update(edit: TextEditState, focused: Boolean) {
+        if (focused) field = edit else if (field === edit) field = null
+    }
+}
+
+/**
  * The one text field: [edit]'s state, drawn plainly, with [onText] told of every change the person
  * makes, **synchronously**.
  *
@@ -226,9 +242,10 @@ fun EditField(
             if (!now.contentEquals(originalText)) echo?.invoke(now.toString())
         }
     }
+    DisposableEffect(edit) { onDispose { FocusedEdit.update(edit, focused = false) } }
     BasicTextField(
         state = edit.state,
-        modifier = modifier,
+        modifier = modifier.onFocusChanged { FocusedEdit.update(edit, it.isFocused) },
         inputTransformation = tellOnChange,
         textStyle = textStyle,
         keyboardOptions = keyboardOptions,

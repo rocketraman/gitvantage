@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
@@ -148,6 +149,7 @@ private fun runApp() = nucleusApplication {
     // so [uiScope] is still the UI-dispatched scope AppState requires.
     val uiScope = rememberCoroutineScope()
     val app = remember { AppState(uiScope) }
+    val filterFocus = remember { FilterFieldFocus() }
     // Keep the window hidden for one beat so it can be created and sized to the saved [windowState]
     // off-screen; revealing it afterward avoids the visible "opens small, then jumps bigger" flash.
     // Driven from the application scope (not the window content) so it fires even while hidden.
@@ -169,6 +171,7 @@ private fun runApp() = nucleusApplication {
             title = "GitVantage",
             icon = appIcon, // taskbar / window icon (X11/Win/macOS; Wayland uses app_id)
             onPreviewKeyEvent = ::zoomShortcut,
+            onKeyEvent = { filterShortcut(it, app, filterFocus) },
         ) {
             // Everything the window draws — the Nucleus-drawn title bar included — sizes itself
             // against one density. Wrapping only the app content would let the two halves
@@ -197,7 +200,7 @@ private fun runApp() = nucleusApplication {
                         Txt("— ${app.counts()["all"]} repositories", 12.sp, Tokens.muted2)
                     }
                 }
-                GitVantageApp(app)
+                GitVantageApp(app, filterFocus)
             }
         }
     }
@@ -230,11 +233,48 @@ private fun zoomShortcut(ev: KeyEvent): Boolean {
     }
 }
 
+/**
+ * Ctrl+F, or a bare `/`, puts the caret in the toolbar's filter field.
+ *
+ * A bare `/` only while no text field has focus ([FocusedEdit]), so a slash in a commit message,
+ * a note or the filter itself stays a slash. Ctrl+F means nothing to a text field, so it works from
+ * anywhere — which is the point of having the chord as well as the bare key.
+ *
+ * The `/` focuses on key *up*. The character it types is delivered after the key-down, so focusing
+ * the field there hands it the slash too. Only a key-down that came with no field focused arms it.
+ *
+ * Not while a modal or overlay is up: the filter sits behind it, and focusing a field the person
+ * can't see would leave their typing going nowhere they can tell.
+ */
+private fun filterShortcut(ev: KeyEvent, app: AppState, filterFocus: FilterFieldFocus): Boolean {
+    if (app.popup != null || app.chooserOpen || app.logOpen || app.diffOpen) return false
+    val ctrl = ev.isCtrlPressed || ev.isMetaPressed
+    if (ev.isShiftPressed || ev.isAltPressed) return false
+    if (ctrl && ev.key == Key.F) {
+        if (ev.type == KeyEventType.KeyDown) filterFocus.focus()
+        return true
+    }
+    if (!ctrl && (ev.key == Key.Slash || ev.key == Key.NumPadDivide)) {
+        when (ev.type) {
+            KeyEventType.KeyDown -> {
+                filterFocus.slashArmed = FocusedEdit.field == null
+                if (!filterFocus.slashArmed) return false
+            }
+            KeyEventType.KeyUp -> if (filterFocus.slashArmed) {
+                filterFocus.slashArmed = false
+                filterFocus.focus()
+            } else return false
+        }
+        return true
+    }
+    return false
+}
+
 @Composable
-fun GitVantageApp(app: AppState) {
+fun GitVantageApp(app: AppState, filterFocus: FilterFieldFocus) {
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().background(Tokens.surface)) {
-            Toolbar(app)
+            Toolbar(app, filterFocus)
             StatusBar(app)
             if (app.bulkCount > 0) BulkActionBar(app) // appears while repos are checked
             TagBar(app)
