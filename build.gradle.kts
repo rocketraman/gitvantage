@@ -634,6 +634,42 @@ tasks.matching { it.name.startsWith("packageGraalvm") && it.name != "packageGraa
         dependsOn(verifyGraalvmNativeImage, smokeTestNativeImage, smokeTestNativeImageSubsystems)
     }
 
+// The .rpm/.deb version, written where electron-builder reads it.
+//
+// Nucleus (2.5.18) hands electron-builder its version through a package.json in the output folder,
+// and writes that file only if it doesn't exist yet: once written it was never refreshed, so every
+// later build kept the first build's version. And the version a pre-release needs can't reach it
+// through the DSL: electron-builder accepts only semver ("1.6.2-alpha.7"), which Nucleus's
+// configuration-time check rejects for Rpm because the version has a '-'.
+//
+// So for the Linux packagers the file is written here, before each run, with the full version —
+// electron-builder itself turns the '-' into '~' for .rpm and .deb, which sorts 1.6.2~alpha.7 after
+// 1.6.1 and before 1.6.2. The other packagers get the file deleted instead, so Nucleus writes it
+// afresh from the plain x.y.z that .msi and .dmg require.
+tasks.withType<dev.nucleusframework.desktop.application.tasks.AbstractElectronBuilderPackageTask>().configureEach {
+    val packageJson = destinationDir.file("package.json")
+    val linux = name.contains("Rpm") || name.contains("Deb")
+    val version = buildVersion.display
+    inputs.property("fullVersion", version) // the DSL only sees x.y.z; alpha.7 → alpha.8 must still repackage
+    doFirst {
+        val file = packageJson.get().asFile
+        if (!linux) { file.delete(); return@doFirst }
+        file.parentFile.mkdirs()
+        file.writeText(
+            """
+            |{
+            |  "name": "gitvantage",
+            |  "version": "$version",
+            |  "description": "A git status dashboard for people who juggle a lot of repositories.",
+            |  "author": "Raman Gupta",
+            |  "private": true
+            |}
+            |
+            """.trimMargin(),
+        )
+    }
+}
+
 
 // --- Subsystem checks on the development classpath ----------------------------------------------
 //
