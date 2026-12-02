@@ -316,7 +316,9 @@ private fun AboutPopup(state: AppState) {
             Txt("${Diagnostics.image} build · ${Diagnostics.platform}", 11.5.sp, Tokens.muted2)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                FlatAction("Release notes", size = 12.sp) { state.openUrl("$REPO_URL/releases/tag/v${BuildInfo.VERSION}") }
+                // A pre-release has no tag of its own, so its notes page would 404; the list has the latest.
+                val notes = if (BuildInfo.IS_RELEASE) "$REPO_URL/releases/tag/v${BuildInfo.VERSION}" else "$REPO_URL/releases"
+                FlatAction("Release notes", size = 12.sp) { state.openUrl(notes) }
                 FlatAction("Source code", size = 12.sp) { state.openUrl(REPO_URL) }
             }
             Spacer(Modifier.height(4.dp))
