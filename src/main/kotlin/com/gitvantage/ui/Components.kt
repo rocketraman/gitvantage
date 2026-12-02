@@ -58,7 +58,16 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.KeyboardActionHandler
+import androidx.compose.foundation.text.input.OutputTransformation
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -165,25 +174,74 @@ fun Modifier.onTagClick(key: Any, onClick: (exclude: Boolean) -> Unit): Modifier
  * here, in state the recomposition cannot reach, removes the failure mode rather than making it
  * rarer.
  *
- * [value] is public and assignable: fields that drive the caret themselves (accepting an inline
- * completion, say) set it directly.
+ * Since Compose 1.13 the state is a [TextFieldState], which owns text and selection together — the
+ * guarantee this class was written to give — and the `TextFieldValue` overload is deprecated. Draw
+ * one with [EditField].
  */
 @androidx.compose.runtime.Stable
 class TextEditState(text: String) {
-    var value by mutableStateOf(TextFieldValue(text, TextRange(text.length)))
+    val state = TextFieldState(text, TextRange(text.length))
 
-    val text: String get() = value.text
+    val text: String get() = state.text.toString()
+
+    /** Where the caret and selection are. */
+    val selection: TextRange get() = state.selection
 
     /** Replace the text, caret at the end — for programmatic changes, not for user edits. */
-    fun setText(text: String) { value = TextFieldValue(text, TextRange(text.length)) }
+    fun setText(text: String) { state.setTextAndPlaceCursorAtEnd(text) }
 
     /** Select the whole field, as Ctrl-A does. */
-    fun selectAll() { value = value.copy(selection = TextRange(0, value.text.length)) }
+    fun selectAll() { state.edit { selection = TextRange(0, length) } }
+}
+
+/**
+ * The one text field: [edit]'s state, drawn plainly, with [onText] told of every change the person
+ * makes, **synchronously**.
+ *
+ * Synchronously is the point of routing it through an [InputTransformation] rather than collecting
+ * `snapshotFlow { text }`. A field mirrored by [rememberTextEdit] compares the outside copy with its
+ * own text in composition and resets the field to the outside copy when they differ; a copy that
+ * learned of a keystroke a frame late would put the field back to the text before it, eating it.
+ * Programmatic edits ([TextEditState.setText]) do not pass through here — whoever makes one tells
+ * the outside copy itself.
+ *
+ * A multi-line field scrolls itself vertically; it needs a bounded height, not a `verticalScroll`.
+ */
+@Composable
+fun EditField(
+    edit: TextEditState,
+    textStyle: TextStyle,
+    cursorBrush: Brush,
+    modifier: Modifier = Modifier,
+    onText: ((String) -> Unit)? = null,
+    singleLine: Boolean = false,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    onKeyboardAction: KeyboardActionHandler? = null,
+    outputTransformation: OutputTransformation? = null,
+) {
+    val echo by androidx.compose.runtime.rememberUpdatedState(onText)
+    val tellOnChange = remember {
+        InputTransformation {
+            val now = asCharSequence()
+            if (!now.contentEquals(originalText)) echo?.invoke(now.toString())
+        }
+    }
+    BasicTextField(
+        state = edit.state,
+        modifier = modifier,
+        inputTransformation = tellOnChange,
+        textStyle = textStyle,
+        keyboardOptions = keyboardOptions,
+        onKeyboardAction = onKeyboardAction,
+        lineLimits = if (singleLine) TextFieldLineLimits.SingleLine else TextFieldLineLimits.MultiLine(),
+        cursorBrush = cursorBrush,
+        outputTransformation = outputTransformation,
+    )
 }
 
 /**
  * A [TextEditState] mirroring a [text] whose source of truth lives elsewhere — app state, a
- * registry entry, a `remember` in the caller. Edits flow out through the field's `onValueChange`;
+ * registry entry, a `remember` in the caller. Edits flow out through [EditField]'s `onText`;
  * changes made to [text] by anything *else* (a "Clear" button, a popup reopening) flow back in
  * here, replacing the text and putting the caret at the end.
  *
@@ -195,7 +253,7 @@ fun rememberTextEdit(text: String, key: Any = Unit): TextEditState {
     val state = remember(key) { TextEditState(text) }
     // In composition rather than a LaunchedEffect: the field must never render a frame showing
     // text the source of truth no longer holds.
-    if (text != state.value.text) state.setText(text)
+    if (text != state.text) state.setText(text)
     return state
 }
 
