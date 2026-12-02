@@ -4,13 +4,14 @@
 package com.gitvantage.git
 
 import java.io.File
+import java.nio.file.Files
 
 /** One directory to register with the filesystem watcher, and whether to descend into it. */
 data class WatchRoot(val path: String, val recursive: Boolean)
 
 /**
  * A repo's top-level directories as they were when last asked about ([checked]), and which of them
- * git ignores without tracking anything inside ([ignored]) — the ones whose events can be dropped.
+ * git ignores without tracking anything inside ([ignored]) — the ones not worth watching.
  */
 data class IgnoredDirs(val checked: Set<String>, val ignored: Set<String>) {
     companion object {
@@ -19,46 +20,51 @@ data class IgnoredDirs(val checked: Set<String>, val ignored: Set<String>) {
 }
 
 /**
- * Which directories of a repo are worth watching.
+ * Which directories of a repo are worth watching — everything except the ones git is ignoring.
  *
- * **Currently: one recursive watch on the repo, and nothing clever.** The pruning this file was
- * written for is withdrawn, and the reason is worth keeping because the idea is still right and only
- * the mechanism is unavailable.
+ * Registering a recursive watch walks the tree it covers: on Linux to add an inotify watch per
+ * directory, on macOS to build the debouncer's file-id map. In a working repo almost every file on
+ * disk is build output — 5,113 ignored of 5,209 on this project, essentially all in `build/` — and
+ * every write a build makes there arrives as an event, which one field report measured at 97% of a
+ * repo's events and half of all the app's rescans.
  *
- * The idea: registering a recursive watch walks the tree it covers, and in a working repo almost
- * every file on disk is build output — 5,113 ignored of 5,209 on this project, essentially all in
- * `build/`. Watching only what git doesn't ignore skips that walk.
+ * Neither the watcher nor the library under it takes an exclusion list, so the pruning is expressed
+ * as *what to register*: a shallow watch on the repo folder, which sees top-level files and the
+ * arrival of a directory, plus a recursive watch on each top-level directory that isn't ignored.
+ * `.git` is always among them — it is how commits, checkouts and fetches are noticed at all.
  *
- * The mechanism: neither the watcher nor the library underneath it takes an exclusion list, so the
- * pruning had to be expressed as *what to register* — a shallow watch on the repo plus a recursive
- * watch per non-ignored top-level directory. About seven registrations where there had been one.
+ * That is several registrations where there used to be one, which was tried once and withdrawn:
+ * every registration then created its own native watcher, an `inotify_init()` from a limit shared
+ * with every other process on the machine, and 36 repos took 258 of 512 before the desktop warned
+ * that file monitoring was about to fail. Since Nucleus 3.0.0 every registration on one watcher
+ * shares its native watcher (NucleusFramework/Nucleus#571), so the count of registrations no longer
+ * costs anything outside the app. `WatchRootsTest` pins that, against the watcher itself.
  *
- * The mechanism is what failed. Every registration creates its own native watcher, and on Linux a
- * native watcher is an `inotify_init()` — one of a *system-wide* budget shared with every other
- * application. Thirty-six repos went from 36 instances to 258 of a 512 limit, and the desktop
- * started warning that file monitoring was about to stop working. For everything, not just here.
- *
- * That is a bad trade at any exchange rate: what pruning bought was about half a second of startup
- * on a background thread; what it cost was half the machine's capacity to watch files at all.
- *
- * What is still possible without that is to drop the events: the build directory is walked and
- * watched as before, but a write inside it no longer rescans the repo — see [ignoredDirs]. That
- * saves the rescans, which a field report showed are what a build actually costs (one repo's
- * `build/` was 97% of its events and half of all the app's rescans), and leaves the walk.
- *
- * So this stays a single watch until the watcher can either share one inotify instance across
- * registrations or take an exclusion list directly — see NucleusFramework/Nucleus#571. That one is
- * fixed upstream (a shared native watcher) but only on the unreleased 2.6/3.0 line: it is not in
- * any 2.5.x, 2.5.18 included, so check the release it ships in before bringing the pruning back.
- * The `check-ignore` query that worked out what to skip is in the history, and the tests with it.
+ * Top level only. An ignored directory nested deeper — a `node_modules` under each package of a
+ * monorepo — is still walked: finding those would mean descending the tree, the walk this exists
+ * to avoid. The big offenders are top-level by convention.
  */
 object WatchRoots {
 
     /**
-     * The watch set for the repo at [repoPath]: one recursive registration, as it was before the
-     * pruning experiment. See this file's header for why it is not several.
+     * The watch set for the repo at [repoPath], given what git said about its top-level
+     * directories ([dirs], from [ignoredDirs]).
+     *
+     * One recursive watch when nothing is ignored, or the layout can't be read: there is nothing to
+     * prune, and watching too much is only slow, where watching too little would be wrong.
+     *
+     * The directories are listed now rather than taken from [dirs], so one that appeared since git
+     * was asked is watched rather than missed. Symlinks are left out, as the recursive watch this
+     * replaces never followed them either.
      */
-    fun forRepo(repoPath: String): List<WatchRoot> = listOf(WatchRoot(repoPath, recursive = true))
+    fun forRepo(repoPath: String, dirs: IgnoredDirs): List<WatchRoot> {
+        val whole = listOf(WatchRoot(repoPath, recursive = true))
+        if (dirs.ignored.isEmpty()) return whole
+        val children = File(repoPath).listFiles()
+            ?.filter { it.isDirectory && !Files.isSymbolicLink(it.toPath()) && it.name !in dirs.ignored }
+            ?: return whole
+        return listOf(WatchRoot(repoPath, recursive = false)) + children.map { WatchRoot(it.path, recursive = true) }
+    }
 
     /**
      * Which of the top-level directories of the repo at [repoPath] git ignores and holds nothing
@@ -73,8 +79,8 @@ object WatchRoots {
      * committed there before, or force-added since: an `.idea/` with its shared run configurations
      * checked in is ignored and still has files whose edits `git status` reports.
      *
-     * Any failure reads as nothing ignored, which costs rescans and is never wrong. `.git` is never
-     * asked about: its events are how commits, checkouts and fetches are noticed at all.
+     * Any failure reads as nothing ignored, which costs a fuller watch and is never wrong. `.git` is
+     * never asked about: its events are how commits, checkouts and fetches are noticed at all.
      */
     fun ignoredDirs(repoPath: String): IgnoredDirs {
         val dir = File(repoPath)

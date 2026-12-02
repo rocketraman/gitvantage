@@ -207,73 +207,45 @@ val WatchActionRouting by testSuite {
 }
 
 /**
- * Dropping events from directories git ignores.
+ * When what git said about a repo's top-level directories has to be asked again — which, with
+ * ignored directories left unwatched, is also when the watch set is re-fitted.
  *
- * What matters is the edge: a build's writes inside `build/` are dropped, while the directory itself
- * appearing, anything at the top, `.git`, and an event naming nothing all still rescan.
+ * The case worth pinning is a new directory appearing: the repo folder is watched shallowly, so its
+ * creation is the only event it produces until it has a watch of its own. Missing that leaves a new
+ * source directory unwatched for as long as the app runs.
  */
-val WatchIgnoredDirs by testSuite {
+val WatchIgnoresStale by testSuite {
 
-    val id = "/src/app"
-    val root = Path.of(id)
-    val ignored = setOf("build", ".gradle")
+    val root = Path.of("/src/app")
+    val checked = setOf("build", "src")
     fun p(rel: String) = root.resolve(rel)
 
-    test("a write inside an ignored directory is dropped") {
-        val action = WatchPolicy.actionFor(id, needsRescan = false, nested = emptyList(), root, ignored) {
-            listOf(p("build/classes/App.class"))
-        }
-        assert(action == WatchAction.Ignore) { "a build write rescanned the repo: $action" }
-    }
-
-    test("a write anywhere else still rescans") {
-        val action = WatchPolicy.actionFor(id, needsRescan = false, nested = emptyList(), root, ignored) {
-            listOf(p("src/main/App.kt"))
-        }
-        assert(action == WatchAction.Rescan(id))
-    }
-
-    test("a move out of an ignored directory into the code still rescans") {
-        val action = WatchPolicy.actionFor(id, needsRescan = false, nested = emptyList(), root, ignored) {
-            listOf(p("build/gen/App.kt"), p("src/main/App.kt"))
-        }
-        assert(action == WatchAction.Rescan(id))
-    }
-
-    test("the ignored directory itself, a top-level file and an event naming nothing are not inside") {
-        assert(!WatchPolicy.inIgnoredDirs(root, ignored, listOf(p("build"))))
-        assert(!WatchPolicy.inIgnoredDirs(root, ignored, listOf(p("build.gradle.kts"))))
-        assert(!WatchPolicy.inIgnoredDirs(root, ignored, emptyList()))
-    }
-
-    test("a lost-events signal is never dropped, whatever paths it carries") {
-        val action = WatchPolicy.actionFor(id, needsRescan = true, nested = emptyList(), root, ignored) {
-            listOf(p("build/x"))
-        }
-        assert(action == WatchAction.Rescan(id))
-    }
-
-    test("events in nested worktrees are still dropped alongside ignored ones") {
-        val nested = listOf("/src/app/.claude/worktrees/feat")
-        val action = WatchPolicy.actionFor(id, needsRescan = false, nested = nested, root, ignored) {
-            listOf(p(".claude/worktrees/feat/App.kt"))
-        }
-        assert(action == WatchAction.Ignore)
-    }
-
-    test("the answer is stale after a new top-level directory or a change to the ignore rules") {
-        val checked = setOf("build", "src")
-        assert(WatchPolicy.ignoresStale(root, checked, listOf(p("dist/app.js"))))
+    test("stale after a change to the ignore rules") {
         assert(WatchPolicy.ignoresStale(root, checked, listOf(p(".gitignore"))))
         assert(WatchPolicy.ignoresStale(root, checked, listOf(p(".git/info/exclude"))))
     }
 
-    test("and not after ordinary writes, git's own files, or a nested .gitignore") {
-        val checked = setOf("build", "src")
-        assert(!WatchPolicy.ignoresStale(root, checked, listOf(p("src/main/App.kt"))))
-        assert(!WatchPolicy.ignoresStale(root, checked, listOf(p(".git/index"))))
-        assert(!WatchPolicy.ignoresStale(root, checked, listOf(p("src/.gitignore"))))
-        assert(!WatchPolicy.ignoresStale(root, checked, listOf(p("README.md"))))
+    test("stale after an event inside a directory that wasn't there when asked") {
+        assert(WatchPolicy.ignoresStale(root, checked, listOf(p("dist/app.js"))))
+    }
+
+    test("stale when a new top-level directory appears, or the watcher can't say what it is") {
+        assert(WatchPolicy.ignoresStale(root, checked, listOf(p("app")), isDirectory = true))
+        assert(WatchPolicy.ignoresStale(root, checked, listOf(p("app")), isDirectory = null))
+    }
+
+    test("stale when a known directory goes or is renamed, whatever the watcher says it was") {
+        // A removed path can't be asked what it was, so the flag may well be false or missing.
+        assert(WatchPolicy.ignoresStale(root, checked, listOf(p("src")), isDirectory = false))
+        assert(WatchPolicy.ignoresStale(root, checked, listOf(p("src"), p("source")), isDirectory = null))
+    }
+
+    test("not after ordinary writes, a top-level file, git's own files, or a nested .gitignore") {
+        assert(!WatchPolicy.ignoresStale(root, checked, listOf(p("src/main/App.kt")), isDirectory = false))
+        assert(!WatchPolicy.ignoresStale(root, checked, listOf(p("README.md")), isDirectory = false))
+        assert(!WatchPolicy.ignoresStale(root, checked, listOf(p(".git/index")), isDirectory = false))
+        assert(!WatchPolicy.ignoresStale(root, checked, listOf(p(".git")), isDirectory = true))
+        assert(!WatchPolicy.ignoresStale(root, checked, listOf(p("src/.gitignore")), isDirectory = false))
     }
 }
 

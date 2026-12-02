@@ -19,6 +19,7 @@ import com.gitvantage.git.RepoOps
 import com.gitvantage.git.RepoScanner
 import com.gitvantage.git.SubmoduleOps
 import com.gitvantage.git.IgnoredDirs
+import com.gitvantage.git.WatchRoot
 import com.gitvantage.git.WatchRoots
 import com.gitvantage.git.WorktreeOps
 import com.gitvantage.git.model.Branch
@@ -500,11 +501,11 @@ class AppState(private val scope: CoroutineScope) {
     private var fsWatcher: FsWatcher? = null
 
     /**
-     * Repo id -> its registrations. A list, not one: a repo is watched as a shallow root plus a
-     * recursive watch per directory git isn't ignoring, so that the build output beside the code
-     * never gets walked. See [WatchRoots].
+     * Repo id -> its registrations, by what each one watches. Several, not one: a repo is watched as a
+     * shallow root plus a recursive watch per directory git isn't ignoring, so that the build output
+     * beside the code never gets walked. See [WatchRoots].
      */
-    private val watchRegs = HashMap<String, List<FsWatchRegistration>>()
+    private val watchRegs = HashMap<String, Map<WatchRoot, FsWatchRegistration>>()
 
     /** Serializes [syncWatches]; [watchRegs] is touched from watch registration alone. */
     private val watchMutex = Mutex()
@@ -675,7 +676,7 @@ class AppState(private val scope: CoroutineScope) {
                 val w = fsWatcher ?: return@withLock
                 want.forEach { id -> if (id !in watchRegs) register(w, id) }
                 (watchRegs.keys - want).forEach { id ->
-                    runCatching { watchRegs.remove(id)?.forEach { it.close() } }
+                    runCatching { watchRegs.remove(id)?.values?.forEach { it.close() } }
                     watchRootById.remove(id)
                     ignoredDirsById.remove(id)
                     watchBursts.remove(id)
@@ -684,20 +685,41 @@ class AppState(private val scope: CoroutineScope) {
         }
     }
 
-    /** Register [id]'s watch set. Caller holds [watchMutex]. */
+    /**
+     * Register [id]'s watch set. Caller holds [watchMutex].
+     *
+     * git is asked which directories it ignores *before* anything is registered, so an ignored
+     * `build/` is never walked, not even once at startup. It is two `git` runs per repo, on
+     * [watchScope], which is where the walk they save would otherwise have run.
+     */
     private fun register(w: FsWatcher, id: String) {
-        // A list of one, today. Every registration carries the repo id as its name, which is what
-        // event routing reads, so the shape survives if [WatchRoots] ever returns several again.
         watchRootById[id] = watchRootFor(id)
-        watchRegs[id] = WatchRoots.forRepo(id).mapNotNull { root ->
-            runCatching { w.watch(watchRootFor(root.path), root.recursive, id) }.getOrNull()
-        }
-        refreshIgnoredDirs(id)
+        val dirs = WatchRoots.ignoredDirs(id)
+        ignoredDirsById[id] = dirs
+        applyWatchSet(w, id, WatchRoots.forRepo(id, dirs))
     }
 
     /**
-     * Repo id -> its top-level directories git ignores, whose events [actionFor] drops. Absent until
-     * the first answer arrives, and nothing is dropped meanwhile.
+     * Bring [id]'s registrations to [want], touching only the ones that differ. Caller holds
+     * [watchMutex].
+     *
+     * New ones are added before old ones are closed, so a directory moving between the two never has
+     * a moment with no watch at all. Every registration carries the repo id as its name, which is
+     * what event routing reads. One that fails to register is left out, as before: the poll still
+     * covers that repo, and the next change to its layout tries again.
+     */
+    private fun applyWatchSet(w: FsWatcher, id: String, want: List<WatchRoot>) {
+        val have = watchRegs[id].orEmpty()
+        val added = (want.toSet() - have.keys).mapNotNull { root ->
+            runCatching { w.watch(watchRootFor(root.path), root.recursive, id) }.getOrNull()?.let { root to it }
+        }
+        (have.keys - want.toSet()).forEach { root -> runCatching { have.getValue(root).close() } }
+        watchRegs[id] = have.filterKeys { it in want } + added
+    }
+
+    /**
+     * Repo id -> what git last said about its top-level directories: the answer its watch set was
+     * built from, and the [IgnoredDirs.checked] names [actionFor] compares events against.
      */
     private val ignoredDirsById = ConcurrentHashMap<String, IgnoredDirs>()
 
@@ -705,17 +727,24 @@ class AppState(private val scope: CoroutineScope) {
     private val ignoredDirsPending: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /**
-     * Ask git again which of [id]'s top-level directories it ignores — at registration, and when an
-     * event says the answer may be out of date ([WatchPolicy.ignoresStale]). Off the watcher's
-     * thread: it is two `git` runs, and the thread delivering events must not wait on a process.
+     * Ask git again which of [id]'s top-level directories it ignores, when an event says the answer
+     * may be out of date ([WatchPolicy.ignoresStale]), and re-fit the watch set to it: a new source
+     * directory gets its watch, a new `build/` doesn't, and one that has gone loses its own. Off the
+     * watcher's thread: it is two `git` runs, and the thread delivering events must not wait on a
+     * process.
      */
     private fun refreshIgnoredDirs(id: String) {
         if (!ignoredDirsPending.add(id)) return
         watchScope.launch {
             try {
                 val dirs = WatchRoots.ignoredDirs(id)
-                // Still watched: a repo untracked while git was answering must not be put back.
-                if (watchRootById.containsKey(id)) ignoredDirsById[id] = dirs
+                watchMutex.withLock {
+                    // Still watched: a repo untracked while git was answering must not be put back.
+                    if (!watchRootById.containsKey(id)) return@withLock
+                    ignoredDirsById[id] = dirs
+                    val w = fsWatcher ?: return@withLock
+                    applyWatchSet(w, id, WatchRoots.forRepo(id, dirs))
+                }
             } finally {
                 ignoredDirsPending.remove(id)
             }
@@ -759,15 +788,16 @@ class AppState(private val scope: CoroutineScope) {
      * scheduled at all.
      *
      * Only worktrees a scan has already found are filtered, so one that has just appeared still gets
-     * through and triggers the scan that discovers it. Ignored directories work the same way: a new
-     * one gets through until the git query its first event sets off has answered.
+     * through and triggers the scan that discovers it. Directories git ignores need no filter: they
+     * aren't watched (see [WatchRoots]), and an event saying the layout has changed re-fits the
+     * watch set through [refreshIgnoredDirs].
      */
     private fun actionFor(ev: FsWatchEvent): WatchAction {
         val id = ev.source?.name
         val root = id?.let(watchRootById::get)
         val known = id?.let(ignoredDirsById::get)
         if (id != null && root != null && known != null && !ev.needsRescan &&
-            WatchPolicy.ignoresStale(root, known.checked, eventPaths(ev))
+            WatchPolicy.ignoresStale(root, known.checked, eventPaths(ev), eventIsDirectory(ev))
         ) {
             refreshIgnoredDirs(id)
         }
@@ -775,10 +805,18 @@ class AppState(private val scope: CoroutineScope) {
             id = id,
             needsRescan = ev.needsRescan,
             nested = id?.let(nestedByRepo::get).orEmpty(),
-            root = root,
-            ignored = known?.ignored.orEmpty(),
             paths = { eventPaths(ev) },
         )
+    }
+
+    /** What the watcher says about whether [ev]'s path is a directory; null when it can't tell. */
+    private fun eventIsDirectory(ev: FsWatchEvent): Boolean? = when (ev) {
+        is FsWatchEvent.Created -> ev.isDirectory
+        is FsWatchEvent.Modified -> ev.isDirectory
+        is FsWatchEvent.Removed -> ev.isDirectory
+        is FsWatchEvent.Moved -> ev.isDirectory
+        is FsWatchEvent.Other -> ev.isDirectory
+        is FsWatchEvent.Overflow -> null
     }
 
     /** The paths an [FsWatchEvent] concerns; empty for an Overflow, which names none. */
