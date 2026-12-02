@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,13 +43,10 @@ import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.foundation.text.input.OutputTransformation
+import androidx.compose.foundation.text.input.insert
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.OffsetMapping
-import androidx.compose.ui.text.input.TransformedText
-import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gitvantage.app.AppState
@@ -762,30 +758,26 @@ fun TagAutocompleteField(
 
     // Accept the active completion into the field, cursor at the end.
     fun accept() { active?.let { edit.setText(it); cycle = 0 } }
-    val atEnd = edit.value.selection.collapsed && edit.value.selection.end == typed.length
-    // Inline completion via a visual transformation: render the active candidate with the typed
-    // substring in black and the completed characters around it in grey — works whether the typed
-    // text is a prefix, a suffix (e.g. "kotlin" → "lang:kotlin"), or in the middle. The field's real
-    // value stays the typed text; the OffsetMapping keeps the cursor correct.
-    val completion = remember(typed, active) {
-        val a = active
-        val start = if (a != null && typed.isNotEmpty()) a.lowercase().indexOf(typed.lowercase()) else -1
-        if (a == null || start < 0) VisualTransformation.None
-        else VisualTransformation {
-            val end = start + typed.length
-            val styled = buildAnnotatedString {
-                withStyle(SpanStyle(color = Tokens.muted2)) { append(a.substring(0, start)) }
-                withStyle(SpanStyle(color = Tokens.text)) { append(typed) }
-                withStyle(SpanStyle(color = Tokens.muted2)) { append(a.substring(end)) }
-            }
-            TransformedText(styled, object : OffsetMapping {
-                override fun originalToTransformed(offset: Int) = start + offset.coerceIn(0, typed.length)
-                override fun transformedToOriginal(offset: Int) = when {
-                    offset <= start -> 0
-                    offset >= end -> typed.length
-                    else -> offset - start
+    val atEnd = edit.selection.collapsed && edit.selection.end == typed.length
+    // Inline completion via an output transformation: render the active candidate with the typed
+    // substring in the text colour and the completed characters around it in grey — works whether
+    // the typed text is a prefix, a suffix (e.g. "kotlin" → "lang:kotlin"), or in the middle. The
+    // field's real value stays the typed text; the field maps the caret across the inserted grey
+    // text itself.
+    val completion = remember(active) {
+        active?.let { a ->
+            OutputTransformation {
+                val typedNow = asCharSequence().toString()
+                val start = if (typedNow.isNotEmpty()) a.lowercase().indexOf(typedNow.lowercase()) else -1
+                if (start >= 0) {
+                    val end = start + typedNow.length
+                    insert(0, a.substring(0, start))
+                    append(a.substring(end))
+                    val grey = SpanStyle(color = Tokens.muted2)
+                    if (start > 0) addStyle(grey, 0, start)
+                    if (end < a.length) addStyle(grey, end, a.length)
                 }
-            })
+            }
         }
     }
     val focus = remember(resetKey) { FocusRequester() }
@@ -798,16 +790,13 @@ fun TagAutocompleteField(
                 .padding(horizontal = 9.dp, vertical = 4.dp),
         ) {
             if (typed.isEmpty()) Txt(placeholder, 11.5.sp, Tokens.muted2, font = MonoFont)
-            BasicTextField(
-                value = edit.value,
-                onValueChange = { nv ->
-                    if (nv.text != edit.text) cycle = 0
-                    edit.value = nv
-                },
+            EditField(
+                edit = edit,
+                onText = { cycle = 0 },
                 singleLine = true,
                 textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = MonoFont, color = Tokens.text),
                 cursorBrush = SolidColor(accent),
-                visualTransformation = completion,
+                outputTransformation = completion,
                 modifier = Modifier.fillMaxWidth().focusRequester(focus)
                     // Selects the typed text only — the greyed completion around it isn't in the
                     // field's value, so there is nothing there to select.

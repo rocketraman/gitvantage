@@ -25,11 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -1055,13 +1051,13 @@ private fun TextInput(
     ) {
         if (value.isEmpty()) Txt(placeholder, 12.5.sp, Tokens.muted2)
         val edit = rememberTextEdit(value)
-        BasicTextField(
-            value = edit.value,
-            onValueChange = { edit.value = it; onValue(it.text) },
+        EditField(
+            edit = edit,
+            onText = onValue,
             singleLine = true,
             textStyle = style,
             cursorBrush = SolidColor(accent),
-            keyboardActions = KeyboardActions(onDone = { onDone() }),
+            onKeyboardAction = { onDone() },
             modifier = Modifier.fillMaxWidth()
                 .selectAllOnDoubleClick { edit.selectAll() }
                 .onPreviewKeyEvent {
@@ -1097,12 +1093,13 @@ private fun MultilineInput(value: String, onValue: (String) -> Unit, placeholder
         // it. Selecting the whole message on that gesture would put the next keystroke one
         // character away from discarding everything typed so far.
         val edit = rememberTextEdit(value)
-        BasicTextField(
-            value = edit.value,
-            onValueChange = { edit.value = it; onValue(it.text) },
+        // The field scrolls itself within the box's fixed height.
+        EditField(
+            edit = edit,
+            onText = onValue,
             textStyle = style,
             cursorBrush = SolidColor(accent),
-            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxSize(),
         )
     }
 }

@@ -23,7 +23,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -130,9 +129,9 @@ private fun ColumnScope.CandidateList(state: AppState) {
         Txt("⌕", 13.sp, Tokens.muted2)
         Box(Modifier.weight(1f)) {
             if (!filtering) Txt("Filter by name or path…", 12.5.sp, Tokens.muted2)
-            BasicTextField(
-                value = edit.value,
-                onValueChange = { edit.value = it; state.chooserFilter = it.text },
+            EditField(
+                edit = edit,
+                onText = { state.chooserFilter = it },
                 singleLine = true,
                 textStyle = TextStyle(fontSize = 12.5.sp, color = Tokens.text, fontFamily = UiFont),
                 cursorBrush = SolidColor(state.accent),

@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -107,9 +106,9 @@ fun Toolbar(state: AppState) {
                 // re-groups and re-lays out the whole repo list — so the caret has to be held
                 // outside that recomposition. See [TextEditState] for what goes wrong otherwise.
                 val edit = rememberTextEdit(state.searchText)
-                BasicTextField(
-                    value = edit.value,
-                    onValueChange = { edit.value = it; state.searchText = it.text },
+                EditField(
+                    edit = edit,
+                    onText = { state.searchText = it },
                     singleLine = true,
                     textStyle = TextStyle(fontSize = 13.sp, color = Tokens.text, fontFamily = UiFont),
                     cursorBrush = SolidColor(Tokens.accent),
